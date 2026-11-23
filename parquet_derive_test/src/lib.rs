@@ -111,6 +111,43 @@ struct ARecordWithRawIdentifiers {
     pub count: i32,
 }
 
+// `Option` fields supported by both the writer and the reader derive
+#[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+struct AnOptionalRecord {
+    pub id: i32,
+    pub maybe_bool: Option<bool>,
+    pub maybe_string: Option<String>,
+    pub maybe_i16: Option<i16>,
+    pub maybe_i32: Option<i32>,
+    pub maybe_u64: Option<u64>,
+    pub maybe_usize: Option<usize>,
+    pub maybe_float: Option<f32>,
+    pub maybe_double: Option<f64>,
+    pub maybe_now: Option<chrono::NaiveDateTime>,
+    pub maybe_date: Option<chrono::NaiveDate>,
+    pub maybe_byte_vec: Option<Vec<u8>>,
+}
+
+// Reads REQUIRED columns of an "APartiallyCompleteRecord" file into `Option` fields
+#[derive(PartialEq, ParquetRecordReader, Debug)]
+struct AnOptionalPrunedRecord {
+    pub string: Option<String>,
+    pub i16: Option<i16>,
+    pub u64: Option<u64>,
+    pub uuid: Option<uuid::Uuid>,
+    pub byte_vec: Option<Vec<u8>>,
+}
+
+#[derive(PartialEq, ParquetRecordWriter, ParquetRecordReader, Debug)]
+struct AMaybeStringRecord {
+    pub maybe_string: Option<String>,
+}
+
+#[derive(PartialEq, ParquetRecordReader, Debug)]
+struct ANestedLeafRecord {
+    pub leaf: Option<i32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +499,188 @@ mod tests {
         };
         foo.do_nothing();
         assert!(foo.validate().is_ok());
+    }
+
+    /// Round-trips `Option` fields through the writer and reader derives.
+    ///
+    /// The reader only gets the non-null values of a column, packed together, and must put
+    /// each one back in its row using the definition levels. Each column below except
+    /// `maybe_u64` has a null before some of its values, so a value placed in the wrong row
+    /// makes the comparison fail.
+    #[test]
+    fn test_parquet_derive_read_option_fields() {
+        let file = get_temp_file("test_parquet_derive_read_option_fields", &[]);
+        let now = chrono::DateTime::from_timestamp_millis(1_700_000_000_123)
+            .unwrap()
+            .naive_utc();
+        let date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        // A vec of records of length six.
+        // Below, `-` indicates None, `S` indicates Some.
+        let drs: Vec<AnOptionalRecord> = (0..6)
+            .map(|i| AnOptionalRecord {
+                id: i,
+                // rows: [t f - f t -] (t/f: Some(true)/Some(false))
+                maybe_bool: (i % 3 != 2).then_some(i % 2 == 0),
+                // rows: [S - S - S -]
+                maybe_string: (i % 2 == 0).then(|| format!("row {i}")),
+                // rows: [- S - S - S]
+                maybe_i16: (i % 2 == 1).then_some(-(i as i16)),
+                // rows: [- S S - S S]
+                maybe_i32: (i % 3 != 0).then_some(i * 100),
+                // rows: [S S S S S S]
+                maybe_u64: Some(i as u64 * 1_000_000_000),
+                // rows: [S - S S S S]
+                maybe_usize: (i != 1).then_some(i as usize),
+                // rows: [- - - S S S]
+                maybe_float: (i >= 3).then_some(i as f32 + 0.5),
+                // rows: [- S - - S -]
+                maybe_double: (i % 3 == 1).then_some(i as f64 * 2.5),
+                // rows: [S - S - S -]
+                maybe_now: (i % 2 == 0).then_some(now),
+                // rows: [- S - S - S]
+                maybe_date: (i % 2 == 1).then_some(date),
+                // rows: [S S - S S S] (row 0 is Some of an empty Vec)
+                maybe_byte_vec: (i != 2).then(|| vec![i as u8; i as usize]),
+            })
+            .collect();
+
+        let generated_schema = drs.as_slice().schema().unwrap();
+        let props = Default::default();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), generated_schema, props).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut out: Vec<AnOptionalRecord> = Vec::new();
+        let mut row_group = reader.get_row_group(0).unwrap();
+        out.read_from_row_group(&mut *row_group, drs.len()).unwrap();
+
+        assert_eq!(drs, out);
+    }
+
+    /// Reads non-nullable (REQUIRED) columns into `Option` fields.
+    ///
+    /// A REQUIRED column has a max definition level of 0 and the reader returns no
+    /// definition levels for it, so every row must be read as `Some`.
+    #[test]
+    fn test_parquet_derive_read_required_columns_into_option_fields() {
+        let file = get_temp_file("test_parquet_derive_read_required_into_option", &[]);
+        let uuid = uuid::Uuid::new_v4();
+        let drs = vec![APartiallyCompleteRecord {
+            bool: true,
+            string: "a string".into(),
+            i16: -45,
+            i32: 456,
+            u64: 4563424,
+            isize: -365,
+            float: 3.5,
+            double: f64::NAN,
+            now: chrono::Utc::now().naive_local(),
+            date: chrono::naive::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap(),
+            uuid,
+            byte_vec: vec![0x65, 0x66, 0x67],
+        }];
+
+        let generated_schema = drs.as_slice().schema().unwrap();
+        let props = Default::default();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), generated_schema, props).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut out: Vec<AnOptionalPrunedRecord> = Vec::new();
+        let mut row_group = reader.get_row_group(0).unwrap();
+        out.read_from_row_group(&mut *row_group, 1).unwrap();
+
+        assert_eq!(
+            out,
+            vec![AnOptionalPrunedRecord {
+                string: Some("a string".into()),
+                i16: Some(-45),
+                u64: Some(4563424),
+                uuid: Some(uuid),
+                byte_vec: Some(vec![0x65, 0x66, 0x67]),
+            }]
+        );
+    }
+
+    /// Asking for more records than the row group holds returns an error for `Option` fields.
+    #[test]
+    fn test_parquet_derive_read_option_fields_short_row_group() {
+        let file = get_temp_file("test_parquet_derive_read_option_fields_short", &[]);
+        let drs = vec![
+            AMaybeStringRecord {
+                maybe_string: Some("a string".into()),
+            },
+            AMaybeStringRecord { maybe_string: None },
+        ];
+
+        let generated_schema = drs.as_slice().schema().unwrap();
+        let props = Default::default();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), generated_schema, props).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut out: Vec<AMaybeStringRecord> = Vec::new();
+        let mut row_group = reader.get_row_group(0).unwrap();
+        let err = out.read_from_row_group(&mut *row_group, 3).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Expected 3 records for column maybe_string, found 2"
+        );
+    }
+
+    /// A leaf in an optional group reads as `None` when either the group or the leaf is null.
+    #[test]
+    fn test_parquet_derive_read_option_field_nested_in_optional_group() {
+        let file = get_temp_file("test_parquet_derive_read_option_nested", &[]);
+        let schema = Arc::new(
+            parse_message_type("message schema { OPTIONAL group g { OPTIONAL INT32 leaf; } }")
+                .unwrap(),
+        );
+
+        let props = Default::default();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), schema, props).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        // definition levels: 0 = `g` is null, 1 = `leaf` is null, 2 = `leaf` has a value
+        column
+            .typed::<parquet::data_type::Int32Type>()
+            .write_batch(&[7], Some(&[0, 1, 2]), None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut out: Vec<ANestedLeafRecord> = Vec::new();
+        let mut row_group = reader.get_row_group(0).unwrap();
+        out.read_from_row_group(&mut *row_group, 3).unwrap();
+
+        assert_eq!(
+            out,
+            vec![
+                ANestedLeafRecord { leaf: None },
+                ANestedLeafRecord { leaf: None },
+                ANestedLeafRecord { leaf: Some(7) },
+            ]
+        );
     }
 
     /// Returns file handle for a temp file in 'target' directory with a provided content

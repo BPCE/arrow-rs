@@ -249,11 +249,16 @@ impl Field {
     /// because this parsing logic is not sophisticated enough for definition
     /// levels beyond 2.
     ///
-    /// `Option` types and references not supported, but the column itself can be nullable
-    /// (i.e., def_level==1), as long as the values are all valid.
+    /// `Option<T>` fields read nulls as `None`. Other fields can still be read from a nullable
+    /// column (i.e., def_level==1), as long as the values are all valid. References are not
+    /// supported.
     pub fn reader_snippet(&self) -> proc_macro2::TokenStream {
         let ident = &self.ident;
         let column_reader = self.ty.column_reader();
+
+        if let Type::Option(_) = &self.ty {
+            return self.option_fields(&column_reader);
+        }
 
         // generate the code to read the column into a vector `vals`
         let write_batch_expr = quote! {
@@ -263,7 +268,7 @@ impl Field {
                 let (total_num, valid_num, decoded_num) = typed.read_records(
                     num_records, Some(&mut definition_levels), None, &mut vals)?;
                 if valid_num != decoded_num {
-                    panic!("Support only valid records, found {} null records in column type {}",
+                    panic!("Found {} null records for field {}, which is not an Option and cannot hold nulls",
                         decoded_num - valid_num, stringify!{#ident});
                 }
             } else {
@@ -432,38 +437,87 @@ impl Field {
     // generates code to read a vector `records` into `field_name` for each record
     fn copied_direct_fields(&self) -> proc_macro2::TokenStream {
         let field_name = &self.ident;
-
-        let value = match self.third_party_type {
-            Some(ThirdPartyType::ChronoNaiveDateTime) => {
-                quote! { ::chrono::naive::NaiveDateTime::from_timestamp_millis(vals[i]).unwrap() }
-            }
-            Some(ThirdPartyType::ChronoNaiveDate) => {
-                // NaiveDateTime::UNIX_EPOCH.num_days_from_ce() == 719163
-                quote! {
-                    ::chrono::naive::NaiveDate::from_num_days_from_ce_opt(vals[i].saturating_add(719163)).unwrap()
-                }
-            }
-            Some(ThirdPartyType::Uuid) => {
-                quote! { ::uuid::Uuid::from_bytes(vals[i].data().try_into().unwrap()) }
-            }
-            _ => match &self.ty {
-                Type::TypePath(_) => match self.ty.last_part().as_str() {
-                    "String" => quote! { String::from(std::str::from_utf8(vals[i].data())
-                    .expect("invalid UTF-8 sequence")) },
-                    t => {
-                        let s: proc_macro2::TokenStream = t.parse().unwrap();
-                        quote! { vals[i] as #s }
-                    }
-                },
-                Type::Vec(_) => quote! { vals[i].data().to_vec() },
-                f => unimplemented!("Unsupported: {:#?}", f),
-            },
-        };
+        let value = self.converted_value(quote! { vals[i] });
 
         quote! {
             for (i, r) in &mut records[..num_records].iter_mut().enumerate() {
                 r.#field_name = #value;
             }
+        }
+    }
+
+    // generates code to read the possibly-null values of a column into an `Option` field
+    fn option_fields(&self, column_reader: &syn::TypePath) -> proc_macro2::TokenStream {
+        let field_name = &self.ident;
+        let column_name = self.ident.unraw().to_string();
+        let value = self.converted_value(quote! { val });
+
+        // `vals` only holds the non-null values, so it is consumed in step with the rows
+        // whose definition level is the maximum. A required column has no levels at all.
+        // A lower level means the leaf or one of its optional ancestor groups is null: all
+        // of these read as `None`, flattening nested optionals into a single `Option`.
+        quote! {
+            {
+                let max_def_level = row_group_reader.metadata().column(idx).column_descr().max_def_level();
+                let mut vals = Vec::new();
+                let mut definition_levels = Vec::new();
+                let records_read = if let #column_reader(mut typed) = column_reader {
+                    typed.read_records(num_records, Some(&mut definition_levels), None, &mut vals)?.0
+                } else {
+                    return Err(::parquet::errors::ParquetError::General(format!(
+                        "Schema and struct disagree on type for {}", #column_name)));
+                };
+                if records_read < num_records {
+                    return Err(::parquet::errors::ParquetError::General(format!(
+                        "Expected {} records for column {}, found {}",
+                        num_records, #column_name, records_read)));
+                }
+                let mut vals = vals.into_iter();
+                for (i, r) in &mut records[..num_records].iter_mut().enumerate() {
+                    r.#field_name = if max_def_level == 0 || definition_levels[i] == max_def_level {
+                        let val = vals.next().ok_or_else(|| ::parquet::errors::ParquetError::General(format!(
+                            "Missing value for column {} at record {}", #column_name, i)))?;
+                        Some(#value)
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+    }
+
+    // generates the expression converting the physical value `val` to the field's rust type,
+    // or to its inner type for an `Option` field
+    fn converted_value(&self, val: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        let ty = match &self.ty {
+            Type::Option(inner) => &**inner,
+            ty => ty,
+        };
+        match ty {
+            Type::TypePath(_) => match self.third_party_type {
+                Some(ThirdPartyType::ChronoNaiveDateTime) => {
+                    quote! { ::chrono::naive::NaiveDateTime::from_timestamp_millis(#val).unwrap() }
+                }
+                Some(ThirdPartyType::ChronoNaiveDate) => {
+                    // NaiveDateTime::UNIX_EPOCH.num_days_from_ce() == 719163
+                    quote! {
+                        ::chrono::naive::NaiveDate::from_num_days_from_ce_opt(#val.saturating_add(719163)).unwrap()
+                    }
+                }
+                Some(ThirdPartyType::Uuid) => {
+                    quote! { ::uuid::Uuid::from_bytes(#val.data().try_into().unwrap()) }
+                }
+                None => match self.ty.last_part().as_str() {
+                    "String" => quote! { String::from(std::str::from_utf8(#val.data())
+                    .expect("invalid UTF-8 sequence")) },
+                    t => {
+                        let s: proc_macro2::TokenStream = t.parse().unwrap();
+                        quote! { #val as #s }
+                    }
+                },
+            },
+            Type::Vec(_) => quote! { #val.data().to_vec() },
+            f => unimplemented!("Unsupported: {:#?}", f),
         }
     }
 
@@ -863,7 +917,7 @@ mod test {
                         let (total_num, valid_num, decoded_num) = typed.read_records(
                             num_records, Some(&mut definition_levels), None, &mut vals)?;
                         if valid_num != decoded_num {
-                            panic!("Support only valid records, found {} null records in column type {}",
+                            panic!("Found {} null records for field {}, which is not an Option and cannot hold nulls",
                                 decoded_num - valid_num, stringify!{counter});
                         }
                     } else {
@@ -1300,7 +1354,7 @@ mod test {
                     let (total_num, valid_num, decoded_num) = typed.read_records(
                         num_records, Some(&mut definition_levels), None, &mut vals)?;
                     if valid_num != decoded_num {
-                        panic!("Support only valid records, found {} null records in column type {}",
+                        panic!("Found {} null records for field {}, which is not an Option and cannot hold nulls",
                             decoded_num - valid_num, stringify!{henceforth});
                     }
                 } else {
@@ -1374,7 +1428,7 @@ mod test {
                     let (total_num, valid_num, decoded_num) = typed.read_records(
                         num_records, Some(&mut definition_levels), None, &mut vals)?;
                     if valid_num != decoded_num {
-                        panic!("Support only valid records, found {} null records in column type {}",
+                        panic!("Found {} null records for field {}, which is not an Option and cannot hold nulls",
                             decoded_num - valid_num, stringify!{henceforth});
                     }
                 } else {
@@ -1448,7 +1502,7 @@ mod test {
                     let (total_num, valid_num, decoded_num) = typed.read_records(
                         num_records, Some(&mut definition_levels), None, &mut vals)?;
                     if valid_num != decoded_num {
-                        panic!("Support only valid records, found {} null records in column type {}",
+                        panic!("Found {} null records for field {}, which is not an Option and cannot hold nulls",
                             decoded_num - valid_num, stringify!{unique_id});
                     }
                 } else {

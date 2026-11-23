@@ -84,6 +84,7 @@ struct ACompleteRecord {
     pub double: f64,
     pub now: chrono::NaiveDateTime,
     pub byte_vec: Vec<u8>,
+    pub maybe_a_string: Option<String>, // null values are read as `None`
 }
 
 // Initialize your parquet file
@@ -110,7 +111,7 @@ chunks.read_from_row_group(&mut *row_group, 1).unwrap();
 - [x] Support reading `String`, `&str`, `bool`, `i32`, `f32`, `f64`, `Vec<u8>`
 - [ ] Support reading/writing dictionaries
 - [x] Support reading/writing logical types like timestamp
-- [ ] Handle definition_levels for `Option` for reading
+- [x] Handle definition_levels for `Option` for reading
 - [ ] Handle definition levels for nested structures for reading
 - [ ] Derive reading/writing tuple struct
 - [ ] Derive reading/writing `tuple` container types

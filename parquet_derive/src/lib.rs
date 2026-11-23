@@ -187,6 +187,9 @@ pub fn parquet_record_writer(input: proc_macro::TokenStream) -> proc_macro::Toke
 /// It is up to the programmer to ensure the names in the struct
 /// fields line up with the schema.
 ///
+/// `Option<T>` fields read null values as `None`. Other fields can be read
+/// from a nullable column only if it contains no nulls, and reading panics otherwise.
+///
 /// Example:
 ///
 /// ```rust
@@ -199,6 +202,7 @@ pub fn parquet_record_writer(input: proc_macro::TokenStream) -> proc_macro::Toke
 /// struct ACompleteRecord {
 ///     pub a_bool: bool,
 ///     pub a_string: String,
+///     pub maybe_a_string: Option<String>,
 /// }
 ///
 /// pub fn read_some_records() -> Vec<ACompleteRecord> {
