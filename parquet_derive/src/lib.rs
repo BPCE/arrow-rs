@@ -271,7 +271,23 @@ pub fn parquet_record_reader(input: proc_macro::TokenStream) -> proc_macro::Toke
           }
         }).take(num_records));
 
-        let records = &mut self[initial_len..]; // Used by all the reader snippets to be more clear
+        // Truncates `self` back to `initial_len` unless disarmed, so a failed read
+        // (error or panic) leaves no partly filled records behind. Declared in its
+        // own block so its name cannot shadow user types in the snippets below.
+        let guard = {
+          struct TruncateOnDrop<'a, T> {
+            vec: &'a mut Vec<T>,
+            len: usize,
+          }
+          impl<T> Drop for TruncateOnDrop<'_, T> {
+            fn drop(&mut self) {
+              self.vec.truncate(self.len);
+            }
+          }
+          TruncateOnDrop { vec: self, len: initial_len }
+        };
+
+        let records = &mut guard.vec[initial_len..]; // Used by all the reader snippets to be more clear
 
         #(
           {
@@ -290,6 +306,7 @@ pub fn parquet_record_reader(input: proc_macro::TokenStream) -> proc_macro::Toke
           }
         );*
 
+        ::std::mem::forget(guard);
         Ok(())
       }
     }
