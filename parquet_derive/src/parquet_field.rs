@@ -253,6 +253,7 @@ impl Field {
     /// (i.e., def_level==1), as long as the values are all valid.
     pub fn reader_snippet(&self) -> proc_macro2::TokenStream {
         let ident = &self.ident;
+        let column_name = ident.unraw().to_string();
         let column_reader = self.ty.column_reader();
 
         // generate the code to read the column into a vector `vals`
@@ -265,6 +266,11 @@ impl Field {
                 if valid_num != decoded_num {
                     panic!("Support only valid records, found {} null records in column type {}",
                         decoded_num - valid_num, stringify!{#ident});
+                }
+                if vals.len() < num_records {
+                    return Err(::parquet::errors::ParquetError::General(format!(
+                        "Expected {} records for column {}, found {}",
+                        num_records, #column_name, vals.len())));
                 }
             } else {
                 panic!("Schema and struct disagree on type for {}", stringify!{#ident});
@@ -866,6 +872,11 @@ mod test {
                             panic!("Support only valid records, found {} null records in column type {}",
                                 decoded_num - valid_num, stringify!{counter});
                         }
+                        if vals.len() < num_records {
+                            return Err(::parquet::errors::ParquetError::General(format!(
+                                "Expected {} records for column {}, found {}",
+                                num_records, "counter", vals.len())));
+                        }
                     } else {
                         panic!("Schema and struct disagree on type for {}", stringify!{counter});
                     }
@@ -1303,6 +1314,11 @@ mod test {
                         panic!("Support only valid records, found {} null records in column type {}",
                             decoded_num - valid_num, stringify!{henceforth});
                     }
+                    if vals.len() < num_records {
+                        return Err(::parquet::errors::ParquetError::General(format!(
+                            "Expected {} records for column {}, found {}",
+                            num_records, "henceforth", vals.len())));
+                    }
                 } else {
                     panic!("Schema and struct disagree on type for {}", stringify!{ henceforth });
                 }
@@ -1377,6 +1393,11 @@ mod test {
                         panic!("Support only valid records, found {} null records in column type {}",
                             decoded_num - valid_num, stringify!{henceforth});
                     }
+                    if vals.len() < num_records {
+                        return Err(::parquet::errors::ParquetError::General(format!(
+                            "Expected {} records for column {}, found {}",
+                            num_records, "henceforth", vals.len())));
+                    }
                 } else {
                     panic!("Schema and struct disagree on type for {}", stringify!{ henceforth });
                 }
@@ -1450,6 +1471,11 @@ mod test {
                     if valid_num != decoded_num {
                         panic!("Support only valid records, found {} null records in column type {}",
                             decoded_num - valid_num, stringify!{unique_id});
+                    }
+                    if vals.len() < num_records {
+                        return Err(::parquet::errors::ParquetError::General(format!(
+                            "Expected {} records for column {}, found {}",
+                            num_records, "unique_id", vals.len())));
                     }
                 } else {
                     panic!("Schema and struct disagree on type for {}", stringify!{ unique_id });

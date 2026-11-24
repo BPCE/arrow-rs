@@ -427,6 +427,38 @@ mod tests {
     }
 
     #[test]
+    fn test_parquet_derive_read_more_records_than_present() {
+        #[derive(ParquetRecordWriter, ParquetRecordReader)]
+        struct ARecord {
+            id: i32,
+        }
+
+        let file = get_temp_file("test_parquet_derive_read_more_records_than_present", &[]);
+        let drs = [ARecord { id: 1 }];
+
+        let schema = drs.as_slice().schema().unwrap();
+        let mut writer =
+            SerializedFileWriter::new(file.try_clone().unwrap(), schema, Default::default())
+                .unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        drs.as_slice().write_to_row_group(&mut row_group).unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut out: Vec<ARecord> = Vec::new();
+        let err = out
+            .read_from_row_group(&mut *reader.get_row_group(0).unwrap(), 2)
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Expected 2 records for column id, found 1"
+        );
+    }
+
+    #[test]
     fn test_aliased_result() {
         // Issue 7547, Where aliasing the `Result` led to
         // a collision with the macro internals of derive ParquetRecordReader
