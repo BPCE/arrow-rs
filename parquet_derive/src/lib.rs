@@ -187,6 +187,8 @@ pub fn parquet_record_writer(input: proc_macro::TokenStream) -> proc_macro::Toke
 /// It is up to the programmer to ensure the names in the struct
 /// fields line up with the schema.
 ///
+/// If the derived `read_from_row_group` returns an error or panics, `self` is left unchanged.
+///
 /// Example:
 ///
 /// ```rust
